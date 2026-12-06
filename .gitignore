@@ -396,8 +396,6 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
-build_files
-raylib-master
 Makefile
 /*.sln
 
@@ -406,6 +404,3 @@ Makefile
 *.swo
 *.swn
 /build/compile_commands.json
-!build/
-build/*
-!build/external/
