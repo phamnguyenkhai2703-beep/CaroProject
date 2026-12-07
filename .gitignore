@@ -406,3 +406,11 @@ Makefile
 *.swo
 *.swn
 /build/compile_commands.json
+
+# MinGW / Premake generated build outputs (keep build/premake5.exe)
+/*.exe
+*.make
+
+# Local game save files
+saves/
+
