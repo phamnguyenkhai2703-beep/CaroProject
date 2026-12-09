@@ -4,6 +4,41 @@ Tất cả các thay đổi quan trọng của dự án **CaroProject** (*Giải
 
 ---
 
+## [2.3.0] - 2026-12-09
+
+### Added (Tính năng mới)
+- **Hệ thống Lưu/Tải không giới hạn & Đặt tên ván lưu (Unlimited Saves & Custom Name)**:
+  - Nâng cấp định dạng lưu lên `CARO_SAVE_V2` (tương thích ngược hoàn toàn với các file `slot1..3.txt` cũ).
+  - Cho phép nhập tên tùy chọn cho ván lưu ngay trong hộp thoại **Lưu**; nếu để trống sẽ tự dùng tên mặc định kèm chế độ chơi và thời gian lưu (`DD/MM/YYYY HH:MM`).
+  - Hỗ trợ **Lưu ván mới** (tạo file mới tự động) hoặc **Ghi đè** ván cũ, danh sách tự sắp xếp mới nhất lên đầu kèm lăn chuột và nút chuyển trang `< / >`.
+  - Màn hình **Load Game** hiển thị tổng số ván đã lưu, phân trang/lăn chuột, và bổ sung nút **Xóa (Del/Xóa)** kèm hộp thoại xác nhận tránh xóa nhầm.
+- **3 thanh kéo âm lượng trong Settings (Master / BGM / SFX)**:
+  - Thêm thanh **Master (Âm lượng chung)** nằm trên cùng điều chỉnh tổng thể cả hai kênh, kèm 2 thanh riêng biệt bên dưới cho **Nhạc nền (BGM)** và **Hiệu ứng bấm nút (SFX)** (0%–100%).
+  - Đồng bộ với nút bật/tắt **Audio (ON/OFF)** và phát âm thanh mẫu khi thả thanh kéo Master/SFX.
+- **Tự động lưu & khôi phục cài đặt (`saves/settings.txt`)**:
+  - Tự động ghi nhớ Ngôn ngữ (`EN/VI`), trạng thái bật/tắt âm thanh và mức âm lượng của cả 3 thanh kéo giữa các lần mở game.
+
+### Changed (Cải tiến UX)
+- **Luồng `Main menu → Lưu trước`**: Khi chọn **Lưu trước** từ hộp thoại xác nhận thoát giữa ván, ngay sau khi lưu mới hoặc ghi đè thành công, game sẽ **tự động thoát thẳng về Main Menu** (kèm thông báo xác nhận đã lưu) thay vì quay lại bàn cờ.
+
+---
+
+## [2.2.0] - 2026-12-09
+
+### Added (Tính năng mới)
+- **Thoát / Chơi lại ngay giữa ván game (Mid-game Exit & Restart)**:
+  - Mở khóa 2 nút **Main menu / Menu chính** và **Restart / Chơi lại** ngay trong lúc đang đánh (`IsPlayingGame == true`).
+  - Khi bàn cờ đã có nước đi, bấm **Main menu** sẽ mở hộp thoại xác nhận (*"Thoát ván hiện tại?"*) với 3 lựa chọn: **Lưu trước** (mở bảng Save 3 slot), **Thoát**, hoặc **Hủy**; bấm **Restart** sẽ mở hộp thoại xác nhận **Chơi lại** / **Hủy**. Khi bàn cờ còn trống hoặc ván đã kết thúc, bấm là thực thi ngay.
+- **Vẽ đường thắng 5 ô (Winning 5-in-a-row Line)**:
+  - Bổ sung `CheckWinnerEx()` tách biệt khỏi AI `Minimax()` để ghi nhận tọa độ ô đầu–cuối của chuỗi 5 ô thắng (ngang, dọc, chéo chính, chéo phụ) mà không bị nhiễu khi AI tính nước.
+  - Tô highlight 5 ô thắng viền vàng kèm đường kẻ đậm 3 lớp (bóng mờ + viền trắng + lõi đỏ/xanh theo phe thắng, bo tròn hai đầu) bằng `DrawLineEx`.
+  - Hỗ trợ hiển thị lại đường thắng tự động khi tải (`Load Game`) một ván đã kết thúc.
+- **Đánh dấu ô vừa đánh gần nhất (Last Move Highlight)**:
+  - Đánh dấu nổi bật ô mới đánh gần nhất (cả nước của người chơi lẫn nước của máy trong PvE) bằng nền vàng nhạt và viền cam (`ORANGE`).
+  - Lưu kèm tọa độ nước đi gần nhất vào file save (`saves/slot*.txt`) và vẫn tương thích ngược hoàn toàn với file save cũ từ `v2.1.0`.
+
+---
+
 ## [2.1.0] - 2026-12-07
 
 ### Added (Tính năng & tài nguyên mới)

@@ -1,6 +1,7 @@
 #include "raylib.h"
 #include "resource_dir.h"
 #include <direct.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,8 +21,12 @@ Vector2 MousePosition;
 // Audio & Settings
 Music music;
 Sound BtnClickSfx;
-int isPausing; // 0=Audio ON, 1=Audio OFF (mutes both BGM and button SFX)
-int Language;  // 0=English, 1=Vietnamese
+int isPausing;      // 0=Audio ON, 1=Audio OFF (mutes both BGM and button SFX)
+int Language;       // 0=English, 1=Vietnamese
+float MasterVolume; // 0.0f..1.0f (controls both BGM and SFX)
+float BgmVolume;    // 0.0f..1.0f
+float SfxVolume;    // 0.0f..1.0f
+int ActiveSlider;   // 0=None, 1=Master, 2=BGM, 3=SFX
 
 // Modes, AI & Characters
 int GameMode;       // 0=PvP, 1=PvE
@@ -31,11 +36,29 @@ int P2Char;         // 0..3
 int CharSelectStep; // 0=choosing P1, 1=choosing P2 (PvP)
 int AiThinkFrames;
 
-// Save/Load UI state
+// Save/Load & Modal UI state
+#define MAX_SAVES 256
 char SaveDir[512];
 bool ShowSaveModal;
+bool ExitAfterSave; // true when Save modal opened via Main menu -> Save first
+char SaveNameInput[64];
+bool SaveNameFocused;
+int SaveListPage;
+int LoadListPage;
+int DeleteConfirmIdx; // -1=None, >=0 index in SaveList awaiting delete confirm
+int BlinkFrames;
+int ConfirmModal; // 0=None, 1=Confirm Exit to Menu, 2=Confirm Restart
 char ToastMessage[128];
 int ToastFrames;
+
+// Board visual tracking (Last move & Winning 5-in-a-row line)
+int LastMoveI;
+int LastMoveJ;
+bool HasWinLine;
+int WinStartI;
+int WinStartJ;
+int WinEndI;
+int WinEndJ;
 
 // Visual Assets
 Texture2D MenuBgTex;
@@ -56,6 +79,10 @@ static const char *CharNamesVI[4] = {"Người chơi 456", "Người chơi 067",
 
 typedef struct {
   bool exists;
+  char filePath[600];
+  char saveName[64];
+  char timestamp[32];
+  long modTime;
   int gameMode;
   int aiDifficulty;
   int currPlayer;
@@ -64,12 +91,20 @@ typedef struct {
   int isPlaying;
   int gameState;
   int grid[11][11];
+  int lastMoveI;
+  int lastMoveJ;
 } SaveSlotData;
+
+SaveSlotData SaveList[MAX_SAVES];
+int SaveCount;
 
 // Forward declarations
 const char *L(const char *en, const char *vi);
 const char *GetCharName(int idx);
 const char *GetDifficultyName(int diff);
+void ApplyAudioSettings();
+void SaveSettings();
+void LoadSettings();
 void PlayButtonClick();
 void DrawGameText(const char *text, float x, float y, float fontSize,
                   Color color);
@@ -81,7 +116,10 @@ void ButtonProcessingEx(const char *, int, int, int, int, int, int, bool);
 void ButtonProcessing(const char *, int, int, int, int, int, int);
 bool CheckCursorOnGrid(int, int);
 void DisplayGridContent(int, int);
+int CheckWinnerEx(int *si, int *sj, int *ei, int *ej);
 int CheckWinner();
+bool HasBoardMoves();
+void DrawWinLineOverlay();
 void DisplayBoardContent();
 void DisplayBoardGame();
 void DisplayCurrentPlayer();
@@ -98,9 +136,12 @@ void ChoosingMode();
 void ChoosingDifficulty();
 void ChoosingCharacter();
 void MakeAiMove();
-bool SaveToSlot(int slot);
-bool ReadSlotData(int slot, SaveSlotData *out);
-bool LoadFromSlot(int slot);
+bool ReadSaveFile(const char *path, SaveSlotData *out);
+void RefreshSaveList();
+bool WriteSaveFile(const char *path, const char *customName);
+bool SaveAsNew(const char *customName);
+bool LoadFromSaveData(const SaveSlotData *data);
+void OpenSaveModal(bool exitAfter);
 
 const char *L(const char *en, const char *vi) {
   return (Language == 1) ? vi : en;
@@ -120,8 +161,63 @@ const char *GetDifficultyName(int diff) {
   return L("Hard", "Khó");
 }
 
+static float Clamp01(float v) {
+  if (v < 0.0f)
+    return 0.0f;
+  if (v > 1.0f)
+    return 1.0f;
+  return v;
+}
+
+void ApplyAudioSettings() {
+  MasterVolume = Clamp01(MasterVolume);
+  BgmVolume = Clamp01(BgmVolume);
+  SfxVolume = Clamp01(SfxVolume);
+  float effBgm = isPausing ? 0.0f : (MasterVolume * BgmVolume);
+  float effSfx = isPausing ? 0.0f : (MasterVolume * SfxVolume);
+  if (music.frameCount > 0)
+    SetMusicVolume(music, effBgm);
+  if (BtnClickSfx.frameCount > 0)
+    SetSoundVolume(BtnClickSfx, effSfx);
+}
+
+void SaveSettings() {
+  _mkdir(SaveDir);
+  char path[600];
+  snprintf(path, sizeof(path), "%s/settings.txt", SaveDir);
+  FILE *f = fopen(path, "w");
+  if (!f)
+    return;
+  fprintf(f, "CARO_SETTINGS_V1\n");
+  fprintf(f, "%d %d %.3f %.3f %.3f\n", Language, isPausing, MasterVolume,
+          BgmVolume, SfxVolume);
+  fclose(f);
+}
+
+void LoadSettings() {
+  char path[600];
+  snprintf(path, sizeof(path), "%s/settings.txt", SaveDir);
+  FILE *f = fopen(path, "r");
+  if (!f)
+    return;
+  char header[32] = {0};
+  int lang = 0, paused = 0;
+  float mv = 1.0f, bv = 1.0f, sv = 1.0f;
+  if (fscanf(f, "%31s", header) == 1 &&
+      strcmp(header, "CARO_SETTINGS_V1") == 0 &&
+      fscanf(f, "%d %d %f %f %f", &lang, &paused, &mv, &bv, &sv) == 5) {
+    Language = (lang == 1) ? 1 : 0;
+    isPausing = (paused == 1) ? 1 : 0;
+    MasterVolume = Clamp01(mv);
+    BgmVolume = Clamp01(bv);
+    SfxVolume = Clamp01(sv);
+  }
+  fclose(f);
+}
+
 void PlayButtonClick() {
-  if (!isPausing && BtnClickSfx.frameCount > 0)
+  if (!isPausing && BtnClickSfx.frameCount > 0 &&
+      (MasterVolume * SfxVolume) > 0.001f)
     PlaySound(BtnClickSfx);
 }
 
@@ -257,7 +353,7 @@ void DisplayGridContent(int i, int j) {
   }
 }
 
-int CheckWinner() {
+int CheckWinnerEx(int *si, int *sj, int *ei, int *ej) {
   const int dx[4] = {0, 1, 1, 1};
   const int dy[4] = {1, 0, 1, -1};
 
@@ -267,9 +363,9 @@ int CheckWinner() {
         if (StateGrid[i][j] != p)
           continue;
         for (int d = 0; d < 4; ++d) {
-          int ei = i + dx[d] * 4;
-          int ej = j + dy[d] * 4;
-          if (ei < 1 || ei > 10 || ej < 1 || ej > 10)
+          int endI = i + dx[d] * 4;
+          int endJ = j + dy[d] * 4;
+          if (endI < 1 || endI > 10 || endJ < 1 || endJ > 10)
             continue;
           bool ok = true;
           for (int k = 1; k <= 4; ++k) {
@@ -278,8 +374,17 @@ int CheckWinner() {
               break;
             }
           }
-          if (ok)
+          if (ok) {
+            if (si)
+              *si = i;
+            if (sj)
+              *sj = j;
+            if (ei)
+              *ei = endI;
+            if (ej)
+              *ej = endJ;
             return p;
+          }
         }
       }
     }
@@ -291,6 +396,16 @@ int CheckWinner() {
       used += (StateGrid[i][j] != 0);
 
   return (used == 100) ? 3 : 0;
+}
+
+int CheckWinner() { return CheckWinnerEx(NULL, NULL, NULL, NULL); }
+
+bool HasBoardMoves() {
+  for (int i = 1; i <= 10; ++i)
+    for (int j = 1; j <= 10; ++j)
+      if (StateGrid[i][j] != 0)
+        return true;
+  return false;
 }
 
 // ---------- PvE AI (Easy / Medium / Hard) ----------
@@ -581,104 +696,398 @@ void MakeAiMove() {
 
   if (StateGrid[bestR][bestC] == 0) {
     StateGrid[bestR][bestC] = 2;
+    LastMoveI = bestR;
+    LastMoveJ = bestC;
     CurrPlayer = 1;
-    int res = CheckWinner();
+    int res = CheckWinnerEx(&WinStartI, &WinStartJ, &WinEndI, &WinEndJ);
     if (res != 0) {
       IsPlayingGame = false;
       GameState = res;
+      HasWinLine = (res == 1 || res == 2);
     }
   }
 }
 
-// ---------- Save & Load (3 Slots) ----------
+// ---------- Unlimited Save & Load System ----------
 
-static void GetSlotPath(int slot, char *buf, size_t bufSize) {
-  snprintf(buf, bufSize, "%s/slot%d.txt", SaveDir, slot);
+static void StripNewline(char *s) {
+  size_t len = strlen(s);
+  while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r')) {
+    s[--len] = '\0';
+  }
 }
 
-bool SaveToSlot(int slot) {
+static void TrimWhitespace(const char *src, char *dst, size_t dstSize) {
+  if (!src || dstSize == 0) {
+    if (dstSize > 0)
+      dst[0] = '\0';
+    return;
+  }
+  while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n')
+    src++;
+  size_t len = strlen(src);
+  while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\t' ||
+                     src[len - 1] == '\r' || src[len - 1] == '\n'))
+    len--;
+  if (len >= dstSize)
+    len = dstSize - 1;
+  memcpy(dst, src, len);
+  dst[len] = '\0';
+}
+
+static void FormatTimeString(time_t t, char *buf, size_t bufSize) {
+  struct tm *tmInfo = localtime(&t);
+  if (tmInfo)
+    strftime(buf, bufSize, "%d/%m/%Y %H:%M", tmInfo);
+  else
+    snprintf(buf, bufSize, "--");
+}
+
+static void FormatSaveDisplayLabel(const SaveSlotData *info, char *out,
+                                   size_t outSize, bool includeTime) {
+  char defaultTitle[128];
+  if (info->gameMode == 0) {
+    snprintf(defaultTitle, sizeof(defaultTitle), "PvP | %s vs %s",
+             GetCharName(info->p1Char), GetCharName(info->p2Char));
+  } else {
+    snprintf(defaultTitle, sizeof(defaultTitle), "PvE (%s) | %s",
+             GetDifficultyName(info->aiDifficulty), GetCharName(info->p1Char));
+  }
+
+  if (info->saveName[0] != '\0') {
+    char modeTag[48];
+    if (info->gameMode == 0)
+      snprintf(modeTag, sizeof(modeTag), "PvP");
+    else
+      snprintf(modeTag, sizeof(modeTag), "PvE %s",
+               GetDifficultyName(info->aiDifficulty));
+
+    if (includeTime && info->timestamp[0] != '\0')
+      snprintf(out, outSize, "%s (%s) - %s", info->saveName, modeTag,
+               info->timestamp);
+    else
+      snprintf(out, outSize, "%s (%s)", info->saveName, modeTag);
+  } else {
+    if (includeTime && info->timestamp[0] != '\0')
+      snprintf(out, outSize, "%s - %s", defaultTitle, info->timestamp);
+    else
+      snprintf(out, outSize, "%s", defaultTitle);
+  }
+}
+
+bool ReadSaveFile(const char *path, SaveSlotData *out) {
+  memset(out, 0, sizeof(*out));
+  FILE *f = fopen(path, "r");
+  if (!f)
+    return false;
+
+  char header[32] = {0};
+  if (!fgets(header, sizeof(header), f)) {
+    fclose(f);
+    return false;
+  }
+  StripNewline(header);
+
+  if (strcmp(header, "CARO_SAVE_V2") == 0) {
+    if (!fgets(out->saveName, sizeof(out->saveName), f)) {
+      fclose(f);
+      return false;
+    }
+    StripNewline(out->saveName);
+
+    if (!fgets(out->timestamp, sizeof(out->timestamp), f)) {
+      fclose(f);
+      return false;
+    }
+    StripNewline(out->timestamp);
+
+    if (fscanf(f, "%d %d %d %d %d %d %d %d %d", &out->gameMode,
+               &out->aiDifficulty, &out->currPlayer, &out->p1Char, &out->p2Char,
+               &out->isPlaying, &out->gameState, &out->lastMoveI,
+               &out->lastMoveJ) != 9) {
+      fclose(f);
+      return false;
+    }
+    for (int i = 1; i <= 10; ++i) {
+      for (int j = 1; j <= 10; ++j) {
+        if (fscanf(f, "%d", &out->grid[i][j]) != 1) {
+          fclose(f);
+          return false;
+        }
+      }
+    }
+  } else if (strcmp(header, "CARO_SAVE_V1") == 0) {
+    out->saveName[0] = '\0';
+    long mt = GetFileModTime(path);
+    FormatTimeString((time_t)mt, out->timestamp, sizeof(out->timestamp));
+
+    if (fscanf(f, "%d %d %d %d %d %d %d", &out->gameMode, &out->aiDifficulty,
+               &out->currPlayer, &out->p1Char, &out->p2Char, &out->isPlaying,
+               &out->gameState) != 7) {
+      fclose(f);
+      return false;
+    }
+    for (int i = 1; i <= 10; ++i) {
+      for (int j = 1; j <= 10; ++j) {
+        if (fscanf(f, "%d", &out->grid[i][j]) != 1) {
+          fclose(f);
+          return false;
+        }
+      }
+    }
+    out->lastMoveI = -1;
+    out->lastMoveJ = -1;
+    if (fscanf(f, "%d %d", &out->lastMoveI, &out->lastMoveJ) != 2) {
+      out->lastMoveI = -1;
+      out->lastMoveJ = -1;
+    }
+  } else {
+    fclose(f);
+    return false;
+  }
+
+  fclose(f);
+  snprintf(out->filePath, sizeof(out->filePath), "%s", path);
+  out->modTime = GetFileModTime(path);
+  out->exists = true;
+  return true;
+}
+
+void RefreshSaveList() {
+  SaveCount = 0;
+  if (!DirectoryExists(SaveDir))
+    return;
+
+  FilePathList files = LoadDirectoryFiles(SaveDir);
+  for (unsigned int i = 0; i < files.count && SaveCount < MAX_SAVES; ++i) {
+    const char *p = files.paths[i];
+    const char *ext = GetFileExtension(p);
+    if (!ext || strcmp(ext, ".txt") != 0)
+      continue;
+    const char *fname = GetFileName(p);
+    if (fname && strcmp(fname, "settings.txt") == 0)
+      continue;
+
+    SaveSlotData item;
+    if (ReadSaveFile(p, &item)) {
+      SaveList[SaveCount++] = item;
+    }
+  }
+  UnloadDirectoryFiles(files);
+
+  // Sort newest first by modification time (fallback: filename descending)
+  for (int i = 1; i < SaveCount; ++i) {
+    SaveSlotData key = SaveList[i];
+    int k = i - 1;
+    while (k >= 0 &&
+           (SaveList[k].modTime < key.modTime ||
+            (SaveList[k].modTime == key.modTime &&
+             strcmp(SaveList[k].filePath, key.filePath) < 0))) {
+      SaveList[k + 1] = SaveList[k];
+      k--;
+    }
+    SaveList[k + 1] = key;
+  }
+}
+
+bool WriteSaveFile(const char *path, const char *customName) {
   _mkdir(SaveDir);
-  char path[600];
-  GetSlotPath(slot, path, sizeof(path));
   FILE *f = fopen(path, "w");
   if (!f)
     return false;
 
-  fprintf(f, "CARO_SAVE_V1\n");
-  fprintf(f, "%d %d %d %d %d %d %d\n", GameMode, AiDifficulty, CurrPlayer,
-          P1Char, P2Char, IsPlayingGame ? 1 : 0, GameState);
+  char cleanName[64];
+  TrimWhitespace(customName, cleanName, sizeof(cleanName));
+
+  char timeBuf[32];
+  FormatTimeString(time(NULL), timeBuf, sizeof(timeBuf));
+
+  fprintf(f, "CARO_SAVE_V2\n");
+  fprintf(f, "%s\n", cleanName);
+  fprintf(f, "%s\n", timeBuf);
+  fprintf(f, "%d %d %d %d %d %d %d %d %d\n", GameMode, AiDifficulty, CurrPlayer,
+          P1Char, P2Char, IsPlayingGame ? 1 : 0, GameState, LastMoveI,
+          LastMoveJ);
   for (int i = 1; i <= 10; ++i) {
     for (int j = 1; j <= 10; ++j) {
       fprintf(f, "%d%c", StateGrid[i][j], (j == 10) ? '\n' : ' ');
     }
   }
   fclose(f);
+  RefreshSaveList();
   return true;
 }
 
-bool ReadSlotData(int slot, SaveSlotData *out) {
-  memset(out, 0, sizeof(*out));
+bool SaveAsNew(const char *customName) {
+  _mkdir(SaveDir);
+  time_t now = time(NULL);
+  struct tm *tmInfo = localtime(&now);
+  char stamp[32] = "00000000_000000";
+  if (tmInfo)
+    strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", tmInfo);
+
   char path[600];
-  GetSlotPath(slot, path, sizeof(path));
-  FILE *f = fopen(path, "r");
-  if (!f)
-    return false;
-
-  char header[32] = {0};
-  if (fscanf(f, "%31s", header) != 1 || strcmp(header, "CARO_SAVE_V1") != 0) {
-    fclose(f);
-    return false;
+  snprintf(path, sizeof(path), "%s/save_%s.txt", SaveDir, stamp);
+  int suffix = 1;
+  while (FileExists(path) && suffix < 1000) {
+    snprintf(path, sizeof(path), "%s/save_%s_%d.txt", SaveDir, stamp, suffix++);
   }
-  if (fscanf(f, "%d %d %d %d %d %d %d", &out->gameMode, &out->aiDifficulty,
-             &out->currPlayer, &out->p1Char, &out->p2Char, &out->isPlaying,
-             &out->gameState) != 7) {
-    fclose(f);
-    return false;
-  }
-  for (int i = 1; i <= 10; ++i) {
-    for (int j = 1; j <= 10; ++j) {
-      if (fscanf(f, "%d", &out->grid[i][j]) != 1) {
-        fclose(f);
-        return false;
-      }
-    }
-  }
-  fclose(f);
-  out->exists = true;
-  return true;
+  return WriteSaveFile(path, customName);
 }
 
-bool LoadFromSlot(int slot) {
-  SaveSlotData data;
-  if (!ReadSlotData(slot, &data))
+bool LoadFromSaveData(const SaveSlotData *data) {
+  if (!data || !data->exists)
     return false;
 
-  GameMode = data.gameMode;
-  AiDifficulty = data.aiDifficulty;
-  CurrPlayer = data.currPlayer;
-  P1Char = data.p1Char;
-  P2Char = data.p2Char;
-  IsPlayingGame = (data.isPlaying != 0);
-  GameState = data.gameState;
+  GameMode = data->gameMode;
+  AiDifficulty = data->aiDifficulty;
+  CurrPlayer = data->currPlayer;
+  P1Char = data->p1Char;
+  P2Char = data->p2Char;
+  IsPlayingGame = (data->isPlaying != 0);
+  GameState = data->gameState;
   for (int i = 1; i <= 10; ++i)
     for (int j = 1; j <= 10; ++j)
-      StateGrid[i][j] = data.grid[i][j];
+      StateGrid[i][j] = data->grid[i][j];
+
+  LastMoveI = data->lastMoveI;
+  LastMoveJ = data->lastMoveJ;
+  HasWinLine = false;
+  if (GameState == 1 || GameState == 2) {
+    int w = CheckWinnerEx(&WinStartI, &WinStartJ, &WinEndI, &WinEndJ);
+    HasWinLine = (w == 1 || w == 2);
+  }
 
   ShowSaveModal = false;
+  ExitAfterSave = false;
+  ConfirmModal = 0;
+  DeleteConfirmIdx = -1;
   AiThinkFrames = 0;
   AppState = 2;
   return true;
 }
 
+void OpenSaveModal(bool exitAfter) {
+  ExitAfterSave = exitAfter;
+  SaveNameInput[0] = '\0';
+  SaveNameFocused = true;
+  SaveListPage = 0;
+  BlinkFrames = 0;
+  RefreshSaveList();
+  ShowSaveModal = true;
+}
+
+static void HandleSaveNameTextInput() {
+  if (!SaveNameFocused)
+    return;
+
+  int key = GetCharPressed();
+  while (key > 0) {
+    if (key >= 32 && key != 127) {
+      int utf8Len = 0;
+      const char *utf8 = CodepointToUTF8(key, &utf8Len);
+      size_t curLen = strlen(SaveNameInput);
+      if (utf8 && utf8Len > 0 && curLen + (size_t)utf8Len < 42) {
+        memcpy(SaveNameInput + curLen, utf8, (size_t)utf8Len);
+        SaveNameInput[curLen + (size_t)utf8Len] = '\0';
+      }
+    }
+    key = GetCharPressed();
+  }
+
+  if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE)) {
+    size_t len = strlen(SaveNameInput);
+    if (len > 0) {
+      // Remove one full UTF-8 character from the end
+      size_t idx = len - 1;
+      while (idx > 0 && ((unsigned char)SaveNameInput[idx] & 0xC0) == 0x80)
+        idx--;
+      SaveNameInput[idx] = '\0';
+    }
+  }
+}
+
 // ---------- Board & Status Display ----------
 
+void DrawWinLineOverlay() {
+  if (!HasWinLine)
+    return;
+
+  Vector2 p1 = {70.0f + 60.0f * WinStartI, 70.0f + 60.0f * WinStartJ};
+  Vector2 p2 = {70.0f + 60.0f * WinEndI, 70.0f + 60.0f * WinEndJ};
+
+  float vx = p2.x - p1.x;
+  float vy = p2.y - p1.y;
+  float len = sqrtf(vx * vx + vy * vy);
+  if (len > 0.001f) {
+    float ux = vx / len;
+    float uy = vy / len;
+    float ext = 16.0f;
+    p1.x -= ux * ext;
+    p1.y -= uy * ext;
+    p2.x += ux * ext;
+    p2.y += uy * ext;
+  }
+
+  Color coreColor = (GameState == 1) ? (Color){230, 41, 55, 255}
+                                     : (Color){0, 121, 241, 255};
+  Color shadowColor = Fade(BLACK, 0.45f);
+
+  // Outer dark shadow
+  DrawLineEx(p1, p2, 14.0f, shadowColor);
+  DrawCircleV(p1, 7.0f, shadowColor);
+  DrawCircleV(p2, 7.0f, shadowColor);
+
+  // Crisp white outline
+  DrawLineEx(p1, p2, 10.0f, WHITE);
+  DrawCircleV(p1, 5.0f, WHITE);
+  DrawCircleV(p2, 5.0f, WHITE);
+
+  // Bold winner-colored core line
+  DrawLineEx(p1, p2, 6.0f, coreColor);
+  DrawCircleV(p1, 3.0f, coreColor);
+  DrawCircleV(p2, 3.0f, coreColor);
+}
+
 void DisplayBoardContent() {
+  // 1. Highlight the 5 winning cells (underneath pieces)
+  if (HasWinLine) {
+    int stepI = (WinEndI - WinStartI) / 4;
+    int stepJ = (WinEndJ - WinStartJ) / 4;
+    Color winCellBg = (GameState == 1) ? Fade(RED, 0.22f)
+                                       : Fade(SKYBLUE, 0.30f);
+    for (int k = 0; k < 5; ++k) {
+      int ci = WinStartI + stepI * k;
+      int cj = WinStartJ + stepJ * k;
+      DrawRectangle(40 + 60 * ci + 2, 40 + 60 * cj + 2, 56, 56, winCellBg);
+      DrawRectangleLinesEx(
+          (Rectangle){40.0f + 60.0f * ci + 2.0f, 40.0f + 60.0f * cj + 2.0f,
+                      56.0f, 56.0f},
+          2.5f, GOLD);
+    }
+  }
+
+  // 2. Highlight the last played cell (underneath its piece)
+  if (LastMoveI >= 1 && LastMoveI <= 10 && LastMoveJ >= 1 && LastMoveJ <= 10 &&
+      StateGrid[LastMoveI][LastMoveJ] != 0) {
+    DrawRectangle(40 + 60 * LastMoveI + 2, 40 + 60 * LastMoveJ + 2, 56, 56,
+                  Fade(GOLD, 0.30f));
+    DrawRectangleLinesEx((Rectangle){40.0f + 60.0f * LastMoveI + 2.0f,
+                                     40.0f + 60.0f * LastMoveJ + 2.0f, 56.0f,
+                                     56.0f},
+                         3.0f, ORANGE);
+  }
+
+  // 3. Draw all pieces
   for (int i = 1; i <= 10; ++i) {
     for (int j = 1; j <= 10; ++j)
       DisplayGridContent(i, j);
   }
 
-  if (ShowSaveModal)
+  // 4. Draw winning 5-in-a-row line on top of pieces
+  DrawWinLineOverlay();
+
+  if (ShowSaveModal || ConfirmModal != 0)
     return;
 
   // In PvE mode, let AI take its turn automatically when CurrPlayer == 2
@@ -694,19 +1103,24 @@ void DisplayBoardContent() {
   for (int i = 1; i <= 10; ++i) {
     for (int j = 1; j <= 10; ++j) {
       if (CheckCursorOnGrid(i, j) && IsPlayingGame) {
-        DrawRectangle(40 + 60 * i, 40 + 60 * j, 60, 60, LIGHTGRAY);
-        DisplayGridContent(i, j);
+        if (!StateGrid[i][j]) {
+          DrawRectangle(40 + 60 * i + 1, 40 + 60 * j + 1, 58, 58,
+                        Fade(LIGHTGRAY, 0.65f));
+        }
 
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !StateGrid[i][j]) {
           StateGrid[i][j] = CurrPlayer;
+          LastMoveI = i;
+          LastMoveJ = j;
           CurrPlayer ^= 3;
           DisplayGridContent(i, j);
           AiThinkFrames = 0;
 
-          int res = CheckWinner();
+          int res = CheckWinnerEx(&WinStartI, &WinStartJ, &WinEndI, &WinEndJ);
           if (res != 0) {
             IsPlayingGame = false;
             GameState = res;
+            HasWinLine = (res == 1 || res == 2);
             return;
           }
         }
@@ -816,6 +1230,9 @@ void ResetBoard() {
     for (int j = 1; j <= 10; ++j)
       StateGrid[i][j] = 0;
   }
+  LastMoveI = -1;
+  LastMoveJ = -1;
+  HasWinLine = false;
 }
 
 // ---------- Screens ----------
@@ -837,6 +1254,9 @@ void ShowMainMenu() {
   if (CheckCursorOnRect(300.0f, 470.0f, 500.0f, 520.0f) &&
       IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
     PlayButtonClick();
+    LoadListPage = 0;
+    DeleteConfirmIdx = -1;
+    RefreshSaveList();
     AppState = 3;
   }
 
@@ -862,39 +1282,57 @@ void ShowMainMenu() {
     PlayButtonClick();
     ExitWindow = true;
   }
+
+  if (ToastFrames > 0) {
+    ToastFrames--;
+    DrawRectangleRounded((Rectangle){210.0f, 20.0f, 380.0f, 38.0f}, 0.3f, 6,
+                         Fade(DARKGREEN, 0.92f));
+    DrawGameTextCentered(ToastMessage, 400.0f, 39.0f, 360.0f, 24.0f, WHITE);
+  }
 }
 
 void PlayingGame() {
   if (GameBgTex.id != 0)
     DrawTexture(GameBgTex, 0, 0, WHITE);
 
-  // Top bar buttons
+  bool modalOpen = ShowSaveModal || (ConfirmModal != 0);
+
+  // Top bar buttons (enabled even mid-game; confirm if moves were played)
   ButtonProcessingEx(L("Main menu", "Menu chính"), 0, 0, 170, 50, 10, 10,
-                     IsPlayingGame || ShowSaveModal);
-  if (CheckCursorOnRect(0.0f, 0.0f, 170.0f, 50.0f) && !IsPlayingGame &&
-      !ShowSaveModal && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                     modalOpen);
+  if (CheckCursorOnRect(0.0f, 0.0f, 170.0f, 50.0f) && !modalOpen &&
+      IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
     PlayButtonClick();
-    AppState = 1;
+    if (IsPlayingGame && HasBoardMoves()) {
+      ConfirmModal = 1;
+    } else {
+      IsPlayingGame = false;
+      AppState = 1;
+    }
   }
 
   ButtonProcessingEx(L("Restart", "Chơi lại"), 170, 0, 310, 50, 10, 10,
-                     IsPlayingGame || ShowSaveModal);
-  if (CheckCursorOnRect(170.0f, 0.0f, 310.0f, 50.0f) && !IsPlayingGame &&
-      !ShowSaveModal && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                     modalOpen);
+  if (CheckCursorOnRect(170.0f, 0.0f, 310.0f, 50.0f) && !modalOpen &&
+      IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
     PlayButtonClick();
-    ResetBoard();
-    IsPlayingGame = true;
-    GameState = 0;
-    CurrPlayer = 1;
-    AiThinkFrames = 0;
+    if (IsPlayingGame && HasBoardMoves()) {
+      ConfirmModal = 2;
+    } else {
+      ResetBoard();
+      IsPlayingGame = true;
+      GameState = 0;
+      CurrPlayer = 1;
+      AiThinkFrames = 0;
+    }
   }
 
   // Save button is enabled even during an active match
-  ButtonProcessingEx(L("Save", "Lưu"), 315, 0, 445, 50, 10, 10, ShowSaveModal);
-  if (CheckCursorOnRect(315.0f, 0.0f, 445.0f, 50.0f) && !ShowSaveModal &&
+  ButtonProcessingEx(L("Save", "Lưu"), 315, 0, 445, 50, 10, 10, modalOpen);
+  if (CheckCursorOnRect(315.0f, 0.0f, 445.0f, 50.0f) && !modalOpen &&
       IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
     PlayButtonClick();
-    ShowSaveModal = true;
+    OpenSaveModal(false);
   }
 
   // Mode badge on top bar
@@ -921,66 +1359,275 @@ void PlayingGame() {
       DisplayDraw();
   }
 
-  // Save Slot Modal Overlay
+  // Save Game Modal Overlay (Unlimited Saves + Custom Name + Overwrite)
   if (ShowSaveModal) {
-    DrawRectangle(0, 0, ScreenWidth, ScreenHeight, Fade(BLACK, 0.55f));
-    DrawRectangleRounded((Rectangle){150.0f, 160.0f, 500.0f, 470.0f}, 0.06f, 8,
-                         Fade(WHITE, 0.96f));
-    DrawRectangleRoundedLinesEx((Rectangle){150.0f, 160.0f, 500.0f, 470.0f},
-                                0.06f, 8, 3.0f, GOLD);
+    BlinkFrames++;
+    HandleSaveNameTextInput();
 
-    DrawGameTextCentered(L("Save Game to Slot", "Lưu ván chơi vào ô"), 400.0f,
-                         205.0f, 460.0f, 36.0f, DARKBLUE);
+    DrawRectangle(0, 0, ScreenWidth, ScreenHeight, Fade(BLACK, 0.58f));
+    DrawRectangleRounded((Rectangle){100.0f, 110.0f, 600.0f, 580.0f}, 0.05f, 8,
+                         Fade(WHITE, 0.97f));
+    DrawRectangleRoundedLinesEx((Rectangle){100.0f, 110.0f, 600.0f, 580.0f},
+                                0.05f, 8, 3.0f, GOLD);
 
-    for (int s = 1; s <= 3; ++s) {
-      SaveSlotData info;
-      bool hasData = ReadSlotData(s, &info);
-      char label[128];
-      if (!hasData) {
-        snprintf(label, sizeof(label), "%s %d - %s", L("Slot", "Ô"), s,
-                 L("Empty", "Trống"));
-      } else if (info.gameMode == 0) {
-        snprintf(label, sizeof(label), "%s %d - PvP (%s)", L("Slot", "Ô"), s,
-                 L("Overwrite", "Ghi đè"));
-      } else {
-        snprintf(label, sizeof(label), "%s %d - PvE %s (%s)", L("Slot", "Ô"), s,
-                 GetDifficultyName(info.aiDifficulty),
-                 L("Overwrite", "Ghi đè"));
+    DrawGameTextCentered(
+        ExitAfterSave ? L("Save & Exit to Menu", "Lưu & Thoát về Menu")
+                      : L("Save Game", "Lưu ván chơi"),
+        400.0f, 150.0f, 560.0f, 34.0f, DARKBLUE);
+
+    // Custom save name input field
+    DrawGameText(L("Save name (leave empty for default):",
+                   "Tên ván lưu (để trống dùng tên mặc định):"),
+                 130.0f, 182.0f, 20.0f, DARKGRAY);
+
+    Rectangle inputRect = {130.0f, 208.0f, 490.0f, 44.0f};
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+      SaveNameFocused = CheckCursorOnRect(inputRect.x, inputRect.y,
+                                          inputRect.x + inputRect.width,
+                                          inputRect.y + inputRect.height);
+    }
+    DrawRectangleRounded(inputRect, 0.15f, 6, (Color){248, 250, 253, 255});
+    DrawRectangleRoundedLinesEx(inputRect, 0.15f, 6,
+                                SaveNameFocused ? 2.5f : 1.5f,
+                                SaveNameFocused ? ORANGE : GRAY);
+
+    if (SaveNameInput[0] != '\0') {
+      char displayBuf[80];
+      bool showCaret = SaveNameFocused && ((BlinkFrames / 15) % 2 == 0);
+      snprintf(displayBuf, sizeof(displayBuf), "%s%s", SaveNameInput,
+               showCaret ? "|" : "");
+      DrawGameText(displayBuf, inputRect.x + 12.0f, inputRect.y + 10.0f, 24.0f,
+                   BLACK);
+    } else {
+      const char *ph =
+          L("Enter custom name...", "Nhập tên ván chơi...");
+      DrawGameText(ph, inputRect.x + 12.0f, inputRect.y + 10.0f, 22.0f, GRAY);
+      if (SaveNameFocused && ((BlinkFrames / 15) % 2 == 0)) {
+        DrawRectangle((int)(inputRect.x + 10.0f), (int)(inputRect.y + 9.0f), 2,
+                      26, ORANGE);
       }
-      int y1 = 245 + (s - 1) * 75;
-      ButtonProcessingEx(label, 190, y1, 610, y1 + 56, 20, 10, false);
-      if (CheckCursorOnRect(190.0f, (float)y1, 610.0f, (float)(y1 + 56)) &&
-          IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-        PlayButtonClick();
-        if (SaveToSlot(s)) {
-          snprintf(ToastMessage, sizeof(ToastMessage), "%s %d!",
-                   L("Saved to Slot", "Đã lưu vào Ô"), s);
-        } else {
-          snprintf(ToastMessage, sizeof(ToastMessage), "%s",
-                   L("Failed to save!", "Lưu thất bại!"));
-        }
+    }
+
+    // Clear text button ("X")
+    ButtonProcessingEx("X", 626, 208, 670, 252, 10, 8, SaveNameInput[0] == '\0');
+    if (SaveNameInput[0] != '\0' &&
+        CheckCursorOnRect(626.0f, 208.0f, 670.0f, 252.0f) &&
+        IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+      PlayButtonClick();
+      SaveNameInput[0] = '\0';
+      SaveNameFocused = true;
+    }
+
+    // Primary button: Save as New (or press Enter)
+    const char *saveNewLabel =
+        ExitAfterSave ? L("Save New & Exit", "Lưu mới & Thoát")
+                      : L("Save as New", "Lưu ván mới");
+    ButtonProcessingEx(saveNewLabel, 130, 264, 670, 314, 20, 10, false);
+    bool triggerSaveNew =
+        (CheckCursorOnRect(130.0f, 264.0f, 670.0f, 314.0f) &&
+         IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) ||
+        (SaveNameFocused && IsKeyPressed(KEY_ENTER));
+    if (triggerSaveNew) {
+      PlayButtonClick();
+      if (SaveAsNew(SaveNameInput)) {
+        snprintf(ToastMessage, sizeof(ToastMessage), "%s",
+                 L("Game saved!", "Đã lưu ván chơi!"));
         ToastFrames = 75;
         ShowSaveModal = false;
+        if (ExitAfterSave) {
+          ExitAfterSave = false;
+          IsPlayingGame = false;
+          AppState = 1;
+        }
+      } else {
+        snprintf(ToastMessage, sizeof(ToastMessage), "%s",
+                 L("Failed to save!", "Lưu thất bại!"));
+        ToastFrames = 75;
       }
     }
 
-    // Bottom modal actions: Exit to Main Menu & Resume
-    ButtonProcessingEx(L("Main menu", "Menu chính"), 190, 520, 385, 575, 10, 10,
-                       false);
-    if (CheckCursorOnRect(190.0f, 520.0f, 385.0f, 575.0f) &&
-        IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-      PlayButtonClick();
-      ShowSaveModal = false;
-      IsPlayingGame = false;
-      AppState = 1;
+    // Overwrite existing saves section (3 per page + wheel/buttons)
+    DrawGameText(L("Or click an existing save to overwrite:",
+                   "Hoặc chọn ván cũ bên dưới để ghi đè:"),
+                 130.0f, 328.0f, 20.0f, DARKGRAY);
+
+    const int perPage = 3;
+    int totalPages = (SaveCount > 0) ? ((SaveCount + perPage - 1) / perPage) : 1;
+    if (SaveListPage >= totalPages)
+      SaveListPage = totalPages - 1;
+    if (SaveListPage < 0)
+      SaveListPage = 0;
+
+    float wheel = GetMouseWheelMove();
+    if (wheel < 0.0f && SaveListPage + 1 < totalPages)
+      SaveListPage++;
+    else if (wheel > 0.0f && SaveListPage > 0)
+      SaveListPage--;
+
+    if (SaveCount == 0) {
+      DrawGameTextCentered(L("No existing saves yet.", "Chưa có ván lưu nào."),
+                           400.0f, 445.0f, 520.0f, 24.0f, GRAY);
+    } else {
+      int startIdx = SaveListPage * perPage;
+      for (int row = 0; row < perPage; ++row) {
+        int idx = startIdx + row;
+        if (idx >= SaveCount)
+          break;
+        char label[180];
+        FormatSaveDisplayLabel(&SaveList[idx], label, sizeof(label), true);
+        int y1 = 356 + row * 62;
+        ButtonProcessingEx(label, 130, y1, 670, y1 + 52, 12, 8, false);
+        if (CheckCursorOnRect(130.0f, (float)y1, 670.0f, (float)(y1 + 52)) &&
+            IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+          PlayButtonClick();
+          const char *nameToUse = (SaveNameInput[0] != '\0')
+                                      ? SaveNameInput
+                                      : SaveList[idx].saveName;
+          if (WriteSaveFile(SaveList[idx].filePath, nameToUse)) {
+            snprintf(ToastMessage, sizeof(ToastMessage), "%s",
+                     L("Save overwritten!", "Đã ghi đè ván lưu!"));
+            ToastFrames = 75;
+            ShowSaveModal = false;
+            if (ExitAfterSave) {
+              ExitAfterSave = false;
+              IsPlayingGame = false;
+              AppState = 1;
+            }
+          } else {
+            snprintf(ToastMessage, sizeof(ToastMessage), "%s",
+                     L("Failed to save!", "Lưu thất bại!"));
+            ToastFrames = 75;
+          }
+        }
+      }
     }
 
-    ButtonProcessingEx(L("Resume", "Tiếp tục"), 415, 520, 610, 575, 10, 10,
-                       false);
-    if (CheckCursorOnRect(415.0f, 520.0f, 610.0f, 575.0f) &&
-        IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-      PlayButtonClick();
-      ShowSaveModal = false;
+    // Pagination bar for overwrite list
+    if (totalPages > 1) {
+      ButtonProcessingEx("<", 275, 550, 335, 588, 10, 6, SaveListPage <= 0);
+      if (SaveListPage > 0 &&
+          CheckCursorOnRect(275.0f, 550.0f, 335.0f, 588.0f) &&
+          IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        PlayButtonClick();
+        SaveListPage--;
+      }
+
+      char pageBuf[32];
+      snprintf(pageBuf, sizeof(pageBuf), "%d / %d", SaveListPage + 1,
+               totalPages);
+      DrawGameTextCentered(pageBuf, 400.0f, 569.0f, 110.0f, 22.0f, DARKBLUE);
+
+      ButtonProcessingEx(">", 465, 550, 525, 588, 10, 6,
+                         SaveListPage + 1 >= totalPages);
+      if (SaveListPage + 1 < totalPages &&
+          CheckCursorOnRect(465.0f, 550.0f, 525.0f, 588.0f) &&
+          IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        PlayButtonClick();
+        SaveListPage++;
+      }
+    }
+
+    // Bottom modal actions
+    if (ExitAfterSave) {
+      ButtonProcessingEx(L("Cancel", "Hủy"), 280, 610, 520, 662, 10, 10, false);
+      if (CheckCursorOnRect(280.0f, 610.0f, 520.0f, 662.0f) &&
+          IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        PlayButtonClick();
+        ShowSaveModal = false;
+        ExitAfterSave = false;
+      }
+    } else {
+      ButtonProcessingEx(L("Main menu", "Menu chính"), 150, 610, 375, 662, 10,
+                         10, false);
+      if (CheckCursorOnRect(150.0f, 610.0f, 375.0f, 662.0f) &&
+          IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        PlayButtonClick();
+        ShowSaveModal = false;
+        ExitAfterSave = false;
+        IsPlayingGame = false;
+        AppState = 1;
+      }
+
+      ButtonProcessingEx(L("Resume", "Tiếp tục"), 425, 610, 650, 662, 10, 10,
+                         false);
+      if (CheckCursorOnRect(425.0f, 610.0f, 650.0f, 662.0f) &&
+          IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        PlayButtonClick();
+        ShowSaveModal = false;
+        ExitAfterSave = false;
+      }
+    }
+  }
+
+  // Confirmation Modal Overlay (Exit mid-game / Restart mid-game)
+  if (ConfirmModal != 0) {
+    DrawRectangle(0, 0, ScreenWidth, ScreenHeight, Fade(BLACK, 0.55f));
+    DrawRectangleRounded((Rectangle){150.0f, 250.0f, 500.0f, 270.0f}, 0.06f, 8,
+                         Fade(WHITE, 0.96f));
+    DrawRectangleRoundedLinesEx((Rectangle){150.0f, 250.0f, 500.0f, 270.0f},
+                                0.06f, 8, 3.0f, GOLD);
+
+    if (ConfirmModal == 1) {
+      DrawGameTextCentered(L("Exit current match?", "Thoát ván hiện tại?"),
+                           400.0f, 305.0f, 460.0f, 36.0f, DARKBLUE);
+      DrawGameTextCentered(
+          L("Unsaved progress will be lost.",
+            "Tiến trình chưa lưu sẽ bị mất."),
+          400.0f, 355.0f, 460.0f, 24.0f, DARKGRAY);
+
+      // 3 buttons: Save first | Exit | Cancel
+      ButtonProcessingEx(L("Save first", "Lưu trước"), 175, 420, 325, 476, 10,
+                         10, false);
+      if (CheckCursorOnRect(175.0f, 420.0f, 325.0f, 476.0f) &&
+          IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        PlayButtonClick();
+        ConfirmModal = 0;
+        OpenSaveModal(true);
+      }
+
+      ButtonProcessingEx(L("Exit", "Thoát"), 340, 420, 465, 476, 10, 10, false);
+      if (CheckCursorOnRect(340.0f, 420.0f, 465.0f, 476.0f) &&
+          IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        PlayButtonClick();
+        ConfirmModal = 0;
+        IsPlayingGame = false;
+        AppState = 1;
+      }
+
+      ButtonProcessingEx(L("Cancel", "Hủy"), 480, 420, 625, 476, 10, 10, false);
+      if (CheckCursorOnRect(480.0f, 420.0f, 625.0f, 476.0f) &&
+          IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        PlayButtonClick();
+        ConfirmModal = 0;
+      }
+    } else if (ConfirmModal == 2) {
+      DrawGameTextCentered(L("Restart current match?", "Chơi lại từ đầu?"),
+                           400.0f, 305.0f, 460.0f, 36.0f, DARKBLUE);
+      DrawGameTextCentered(
+          L("The current board will be cleared.",
+            "Bàn cờ hiện tại sẽ được xóa trắng."),
+          400.0f, 355.0f, 460.0f, 24.0f, DARKGRAY);
+
+      // 2 buttons: Restart | Cancel
+      ButtonProcessingEx(L("Restart", "Chơi lại"), 195, 420, 385, 476, 10, 10,
+                         false);
+      if (CheckCursorOnRect(195.0f, 420.0f, 385.0f, 476.0f) &&
+          IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        PlayButtonClick();
+        ConfirmModal = 0;
+        ResetBoard();
+        IsPlayingGame = true;
+        GameState = 0;
+        CurrPlayer = 1;
+        AiThinkFrames = 0;
+      }
+
+      ButtonProcessingEx(L("Cancel", "Hủy"), 415, 420, 605, 476, 10, 10, false);
+      if (CheckCursorOnRect(415.0f, 420.0f, 605.0f, 476.0f) &&
+          IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        PlayButtonClick();
+        ConfirmModal = 0;
+      }
     }
   }
 
@@ -997,98 +1644,288 @@ void LoadGame() {
   if (MenuBgTex.id != 0)
     DrawTexture(MenuBgTex, 0, 0, WHITE);
 
-  DrawRectangleRounded((Rectangle){100.0f, 340.0f, 600.0f, 370.0f}, 0.06f, 8,
-                       Fade(WHITE, 0.92f));
-  DrawRectangleRoundedLinesEx((Rectangle){100.0f, 340.0f, 600.0f, 370.0f},
-                              0.06f, 8, 3.0f, GOLD);
+  DrawRectangleRounded((Rectangle){70.0f, 260.0f, 660.0f, 465.0f}, 0.05f, 8,
+                       Fade(WHITE, 0.93f));
+  DrawRectangleRoundedLinesEx((Rectangle){70.0f, 260.0f, 660.0f, 465.0f}, 0.05f,
+                              8, 3.0f, GOLD);
 
-  DrawGameTextCentered(L("Load Saved Game", "Tải ván chơi đã lưu"), 400.0f,
-                       378.0f, 560.0f, 36.0f, DARKBLUE);
+  char headerBuf[96];
+  snprintf(headerBuf, sizeof(headerBuf), "%s (%d)",
+           L("Load Saved Game", "Tải ván chơi đã lưu"), SaveCount);
+  DrawGameTextCentered(headerBuf, 400.0f, 298.0f, 620.0f, 34.0f, DARKBLUE);
 
-  for (int s = 1; s <= 3; ++s) {
-    SaveSlotData info;
-    bool hasData = ReadSlotData(s, &info);
-    char label[160];
-    if (!hasData) {
-      snprintf(label, sizeof(label), "%s %d - %s", L("Slot", "Ô"), s,
-               L("Empty", "Trống"));
-    } else if (info.gameMode == 0) {
-      snprintf(label, sizeof(label), "%s %d: PvP | %s vs %s", L("Slot", "Ô"), s,
-               GetCharName(info.p1Char), GetCharName(info.p2Char));
-    } else {
-      snprintf(label, sizeof(label), "%s %d: PvE (%s) | %s", L("Slot", "Ô"), s,
-               GetDifficultyName(info.aiDifficulty), GetCharName(info.p1Char));
+  bool confirmOpen = (DeleteConfirmIdx >= 0 && DeleteConfirmIdx < SaveCount);
+  const int perPage = 4;
+  int totalPages = (SaveCount > 0) ? ((SaveCount + perPage - 1) / perPage) : 1;
+  if (LoadListPage >= totalPages)
+    LoadListPage = totalPages - 1;
+  if (LoadListPage < 0)
+    LoadListPage = 0;
+
+  if (!confirmOpen) {
+    float wheel = GetMouseWheelMove();
+    if (wheel < 0.0f && LoadListPage + 1 < totalPages)
+      LoadListPage++;
+    else if (wheel > 0.0f && LoadListPage > 0)
+      LoadListPage--;
+  }
+
+  if (SaveCount == 0) {
+    DrawGameTextCentered(
+        L("No saved games yet.", "Chưa có ván chơi nào được lưu."), 400.0f,
+        475.0f, 600.0f, 28.0f, GRAY);
+  } else {
+    int startIdx = LoadListPage * perPage;
+    for (int row = 0; row < perPage; ++row) {
+      int idx = startIdx + row;
+      if (idx >= SaveCount)
+        break;
+      char label[180];
+      FormatSaveDisplayLabel(&SaveList[idx], label, sizeof(label), true);
+      int y1 = 335 + row * 74;
+
+      // Load button
+      ButtonProcessingEx(label, 98, y1, 610, y1 + 58, 12, 8, confirmOpen);
+      if (!confirmOpen &&
+          CheckCursorOnRect(98.0f, (float)y1, 610.0f, (float)(y1 + 58)) &&
+          IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        PlayButtonClick();
+        LoadFromSaveData(&SaveList[idx]);
+        return;
+      }
+
+      // Delete button
+      ButtonProcessingEx(L("Del", "Xóa"), 620, y1, 702, y1 + 58, 8, 8,
+                         confirmOpen);
+      if (!confirmOpen &&
+          CheckCursorOnRect(620.0f, (float)y1, 702.0f, (float)(y1 + 58)) &&
+          IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        PlayButtonClick();
+        DeleteConfirmIdx = idx;
+      }
     }
-    int y1 = 420 + (s - 1) * 85;
-    ButtonProcessingEx(label, 140, y1, 660, y1 + 64, 15, 10, !hasData);
-    if (hasData &&
-        CheckCursorOnRect(140.0f, (float)y1, 660.0f, (float)(y1 + 64)) &&
+  }
+
+  // Pagination controls
+  if (totalPages > 1) {
+    ButtonProcessingEx("<", 275, 650, 335, 695, 10, 8,
+                       confirmOpen || LoadListPage <= 0);
+    if (!confirmOpen && LoadListPage > 0 &&
+        CheckCursorOnRect(275.0f, 650.0f, 335.0f, 695.0f) &&
         IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
       PlayButtonClick();
-      LoadFromSlot(s);
+      LoadListPage--;
+    }
+
+    char pageBuf[32];
+    snprintf(pageBuf, sizeof(pageBuf), "%s %d / %d", L("Page", "Trang"),
+             LoadListPage + 1, totalPages);
+    DrawGameTextCentered(pageBuf, 400.0f, 672.0f, 120.0f, 22.0f, DARKBLUE);
+
+    ButtonProcessingEx(">", 465, 650, 525, 695, 10, 8,
+                       confirmOpen || LoadListPage + 1 >= totalPages);
+    if (!confirmOpen && LoadListPage + 1 < totalPages &&
+        CheckCursorOnRect(465.0f, 650.0f, 525.0f, 695.0f) &&
+        IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+      PlayButtonClick();
+      LoadListPage++;
     }
   }
 
   ButtonProcessingEx(L("Main menu", "Menu chính"), 0, 750, 170, 800, 10, 10,
-                     false);
-  if (CheckCursorOnRect(0.0f, 750.0f, 170.0f, 800.0f) &&
+                     confirmOpen);
+  if (!confirmOpen && CheckCursorOnRect(0.0f, 750.0f, 170.0f, 800.0f) &&
       IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
     PlayButtonClick();
     AppState = 1;
   }
+
+  // Delete confirmation modal
+  if (confirmOpen) {
+    DrawRectangle(0, 0, ScreenWidth, ScreenHeight, Fade(BLACK, 0.55f));
+    DrawRectangleRounded((Rectangle){160.0f, 270.0f, 480.0f, 240.0f}, 0.06f, 8,
+                         Fade(WHITE, 0.97f));
+    DrawRectangleRoundedLinesEx((Rectangle){160.0f, 270.0f, 480.0f, 240.0f},
+                                0.06f, 8, 3.0f, RED);
+
+    DrawGameTextCentered(L("Delete saved game?", "Xóa ván đã lưu này?"), 400.0f,
+                         322.0f, 440.0f, 34.0f, MAROON);
+
+    char itemLabel[180];
+    FormatSaveDisplayLabel(&SaveList[DeleteConfirmIdx], itemLabel,
+                           sizeof(itemLabel), false);
+    DrawGameTextCentered(itemLabel, 400.0f, 372.0f, 440.0f, 22.0f, DARKGRAY);
+
+    ButtonProcessingEx(L("Delete", "Xóa"), 200, 425, 380, 480, 10, 10, false);
+    if (CheckCursorOnRect(200.0f, 425.0f, 380.0f, 480.0f) &&
+        IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+      PlayButtonClick();
+      remove(SaveList[DeleteConfirmIdx].filePath);
+      DeleteConfirmIdx = -1;
+      RefreshSaveList();
+    }
+
+    ButtonProcessingEx(L("Cancel", "Hủy"), 420, 425, 600, 480, 10, 10, false);
+    if (CheckCursorOnRect(420.0f, 425.0f, 600.0f, 480.0f) &&
+        IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+      PlayButtonClick();
+      DeleteConfirmIdx = -1;
+    }
+  }
+}
+
+static bool DrawVolumeSlider(int sliderId, const char *label, float centerY,
+                             float *value, bool highlightMaster) {
+  float labelX = 135.0f;
+  float trackX = 320.0f;
+  float trackW = 265.0f;
+  float trackH = 12.0f;
+  float trackY = centerY - trackH * 0.5f;
+
+  // Label
+  DrawGameText(label, labelX, centerY - 13.0f, 24.0f,
+               highlightMaster ? DARKBLUE : BLACK);
+
+  // Hit detection & drag handling
+  bool hovered = CheckCursorOnRect(trackX - 12.0f, centerY - 18.0f,
+                                   trackX + trackW + 12.0f, centerY + 18.0f);
+  if (hovered && IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+    ActiveSlider = sliderId;
+
+  bool released = false;
+  if (ActiveSlider == sliderId) {
+    if (IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+      float newVal = Clamp01((MousePosition.x - trackX) / trackW);
+      *value = newVal;
+      if (sliderId == 1 && isPausing && newVal > 0.01f) {
+        isPausing = 0;
+        ResumeMusicStream(music);
+      }
+      ApplyAudioSettings();
+    } else {
+      ActiveSlider = 0;
+      SaveSettings();
+      released = true;
+    }
+  }
+
+  float v = Clamp01(*value);
+  Color fillCol =
+      isPausing ? GRAY : (highlightMaster ? ORANGE : (Color){45, 165, 235, 255});
+  Color knobCol =
+      isPausing ? LIGHTGRAY : (highlightMaster ? GOLD : SKYBLUE);
+
+  // Track background
+  DrawRectangleRounded((Rectangle){trackX, trackY, trackW, trackH}, 0.5f, 6,
+                       (Color){215, 222, 230, 255});
+  // Filled portion
+  if (v > 0.001f) {
+    float fillW = trackW * v;
+    if (fillW < trackH)
+      fillW = trackH;
+    DrawRectangleRounded((Rectangle){trackX, trackY, fillW, trackH}, 0.5f, 6,
+                         fillCol);
+  }
+  DrawRectangleRoundedLinesEx((Rectangle){trackX, trackY, trackW, trackH}, 0.5f,
+                              6, 1.5f, DARKGRAY);
+
+  // Knob
+  float knobX = trackX + trackW * v;
+  float knobR = (ActiveSlider == sliderId || hovered) ? 13.0f : 11.0f;
+  DrawCircleV((Vector2){knobX, centerY}, knobR, WHITE);
+  DrawCircleV((Vector2){knobX, centerY}, knobR - 2.5f, knobCol);
+  DrawCircleLines((int)knobX, (int)centerY, knobR, DARKGRAY);
+
+  // Percentage label
+  char pct[16];
+  snprintf(pct, sizeof(pct), "%d%%", (int)(v * 100.0f + 0.5f));
+  DrawGameTextCentered(pct, 632.0f, centerY, 70.0f, 22.0f,
+                       isPausing ? GRAY : BLACK);
+
+  return released;
 }
 
 void ShowSettings() {
   if (MenuBgTex.id != 0)
     DrawTexture(MenuBgTex, 0, 0, WHITE);
 
-  DrawRectangleRounded((Rectangle){140.0f, 360.0f, 520.0f, 240.0f}, 0.08f, 8,
-                       Fade(WHITE, 0.90f));
-  DrawRectangleRoundedLinesEx((Rectangle){140.0f, 360.0f, 520.0f, 240.0f},
-                              0.08f, 8, 3.0f, GOLD);
+  DrawRectangleRounded((Rectangle){110.0f, 255.0f, 580.0f, 445.0f}, 0.06f, 8,
+                       Fade(WHITE, 0.93f));
+  DrawRectangleRoundedLinesEx((Rectangle){110.0f, 255.0f, 580.0f, 445.0f},
+                              0.06f, 8, 3.0f, GOLD);
 
-  // Audio Row (mutes both BGM and button SFX)
-  DrawRectangle(180, 400, 200, 50, Fade(WHITE, 0.95f));
-  DrawRectangleLines(180, 400, 200, 50, BLACK);
-  DrawGameTextCentered(L("Audio", "Âm thanh"), 280.0f, 425.0f, 180.0f, 30.0f,
+  DrawGameTextCentered(L("Settings", "Cài đặt"), 400.0f, 288.0f, 520.0f, 34.0f,
+                       DARKBLUE);
+
+  // Row 1: Audio ON/OFF
+  DrawRectangle(135, 322, 175, 44, Fade(WHITE, 0.95f));
+  DrawRectangleLines(135, 322, 175, 44, BLACK);
+  DrawGameTextCentered(L("Audio", "Âm thanh"), 222.5f, 344.0f, 160.0f, 26.0f,
                        BLACK);
 
   if (isPausing) {
-    ButtonProcessingEx(L("OFF", "TẮT"), 420, 400, 620, 450, 20, 10, false);
-    if (CheckCursorOnRect(420.0f, 400.0f, 620.0f, 450.0f) &&
+    ButtonProcessingEx(L("OFF", "TẮT"), 340, 322, 540, 366, 20, 8, false);
+    if (CheckCursorOnRect(340.0f, 322.0f, 540.0f, 366.0f) &&
         IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
       isPausing = 0;
+      if (MasterVolume <= 0.01f)
+        MasterVolume = 0.7f;
+      ApplyAudioSettings();
       ResumeMusicStream(music);
+      SaveSettings();
       PlayButtonClick();
     }
   } else {
-    ButtonProcessingEx(L("ON", "BẬT"), 420, 400, 620, 450, 30, 10, false);
-    if (CheckCursorOnRect(420.0f, 400.0f, 620.0f, 450.0f) &&
+    ButtonProcessingEx(L("ON", "BẬT"), 340, 322, 540, 366, 30, 8, false);
+    if (CheckCursorOnRect(340.0f, 322.0f, 540.0f, 366.0f) &&
         IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
       isPausing = 1;
+      ApplyAudioSettings();
       PauseMusicStream(music);
+      SaveSettings();
     }
   }
 
-  // Language Row (EN / VI)
-  DrawRectangle(180, 490, 200, 50, Fade(WHITE, 0.95f));
-  DrawRectangleLines(180, 490, 200, 50, BLACK);
-  DrawGameTextCentered(L("Language", "Ngôn ngữ"), 280.0f, 515.0f, 180.0f, 30.0f,
+  // Row 2: Master Volume (controls both BGM & SFX, positioned above both)
+  if (DrawVolumeSlider(1, L("Master", "Âm lượng chung"), 408.0f, &MasterVolume,
+                       true)) {
+    PlayButtonClick();
+  }
+
+  // Row 3: BGM Volume
+  DrawVolumeSlider(2, L("Music (BGM)", "Nhạc nền"), 466.0f, &BgmVolume, false);
+
+  // Row 4: SFX Volume
+  if (DrawVolumeSlider(3, L("Effects (SFX)", "Hiệu ứng"), 524.0f, &SfxVolume,
+                       false)) {
+    PlayButtonClick();
+  }
+
+  // Row 5: Language (EN / VI)
+  DrawRectangle(135, 572, 175, 46, Fade(WHITE, 0.95f));
+  DrawRectangleLines(135, 572, 175, 46, BLACK);
+  DrawGameTextCentered(L("Language", "Ngôn ngữ"), 222.5f, 595.0f, 160.0f, 26.0f,
                        BLACK);
 
-  ButtonProcessingEx((Language == 0) ? "English" : "Tiếng Việt", 420, 490, 620,
-                     540, 20, 10, false);
-  if (CheckCursorOnRect(420.0f, 490.0f, 620.0f, 540.0f) &&
+  ButtonProcessingEx((Language == 0) ? "English" : "Tiếng Việt", 340, 572, 540,
+                     618, 20, 8, false);
+  if (CheckCursorOnRect(340.0f, 572.0f, 540.0f, 618.0f) &&
       IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
     PlayButtonClick();
     Language ^= 1;
+    SaveSettings();
   }
+
+  DrawGameTextCentered(
+      L("Settings are saved automatically.", "Cài đặt được tự động lưu."),
+      400.0f, 662.0f, 540.0f, 20.0f, DARKGRAY);
 
   ButtonProcessingEx(L("Main menu", "Menu chính"), 0, 750, 170, 800, 10, 10,
                      false);
   if (CheckCursorOnRect(0.0f, 750.0f, 170.0f, 800.0f) &&
       IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
     PlayButtonClick();
+    ActiveSlider = 0;
     AppState = 1;
   }
 }
@@ -1261,6 +2098,7 @@ void ChoosingCharacter() {
         CurrPlayer = 1;
         AiThinkFrames = 0;
         ShowSaveModal = false;
+        ConfirmModal = 0;
         AppState = 2;
       } else {
         if (CharSelectStep == 0) {
@@ -1274,6 +2112,7 @@ void ChoosingCharacter() {
           CurrPlayer = 1;
           AiThinkFrames = 0;
           ShowSaveModal = false;
+          ConfirmModal = 0;
           AppState = 2;
         }
       }
@@ -1378,6 +2217,14 @@ int main() {
   AppState = 1;
   isPausing = 0;
   Language = 0;
+  MasterVolume = 1.0f;
+  BgmVolume = 1.0f;
+  SfxVolume = 1.0f;
+  ActiveSlider = 0;
+  LoadSettings();
+  ApplyAudioSettings();
+  if (isPausing)
+    PauseMusicStream(music);
   GameMode = 0;
   AiDifficulty = 1;
   P1Char = 0;
@@ -1385,7 +2232,19 @@ int main() {
   CharSelectStep = 0;
   AiThinkFrames = 0;
   ShowSaveModal = false;
+  ExitAfterSave = false;
+  SaveNameInput[0] = '\0';
+  SaveNameFocused = false;
+  SaveListPage = 0;
+  LoadListPage = 0;
+  DeleteConfirmIdx = -1;
+  BlinkFrames = 0;
+  SaveCount = 0;
+  ConfirmModal = 0;
   ToastFrames = 0;
+  LastMoveI = -1;
+  LastMoveJ = -1;
+  HasWinLine = false;
 
   ResetBoard();
 
