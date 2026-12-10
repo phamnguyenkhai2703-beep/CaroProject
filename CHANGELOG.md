@@ -4,6 +4,14 @@ Tất cả các thay đổi quan trọng của dự án **CaroProject** (*Giải
 
 ---
 
+## [2.3.1] - 2026-12-10
+
+### Changed (Cập nhật)
+- **Màn hình Credit (`ShowCredit()`)**:
+  - Bổ sung đầy đủ thông tin đồ án (song ngữ Anh / Việt): môn **Cơ sở lập trình**, GVHD **Trương Toàn Thịnh**, **Nhóm 02 (K26)** — **Khoa Công nghệ Thông tin** — **Trường ĐH Khoa học Tự nhiên, ĐHQG-HCM**, cùng danh sách 5 thành viên (*Phạm Nguyên Khải, Đào Trọng Phú, Nguyễn Gia Bảo, Đoàn Gia Huy, Đỗ Văn Thức*), giữ nguyên thông tin `C & Raylib` và nhạc nền `Mario Paint (ueotan)`.
+
+---
+
 ## [2.3.0] - 2026-12-09
 
 ### Added (Tính năng mới)

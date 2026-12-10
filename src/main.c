@@ -1934,17 +1934,45 @@ void ShowCredit() {
   if (MenuBgTex.id != 0)
     DrawTexture(MenuBgTex, 0, 0, WHITE);
 
-  DrawRectangleRounded((Rectangle){140.0f, 400.0f, 520.0f, 220.0f}, 0.08f, 8,
-                       Fade(WHITE, 0.92f));
-  DrawRectangleRoundedLinesEx((Rectangle){140.0f, 400.0f, 520.0f, 220.0f},
-                              0.08f, 8, 3.0f, GOLD);
+  DrawRectangleRounded((Rectangle){80.0f, 260.0f, 640.0f, 470.0f}, 0.06f, 8,
+                       Fade(WHITE, 0.94f));
+  DrawRectangleRoundedLinesEx((Rectangle){80.0f, 260.0f, 640.0f, 470.0f},
+                              0.06f, 8, 3.0f, GOLD);
 
   DrawGameTextCentered(L("MrBest $1000 Caro", "Caro Giải Thưởng $1000 MrBest"),
-                       400.0f, 455.0f, 480.0f, 34.0f, DARKBLUE);
+                       400.0f, 296.0f, 600.0f, 32.0f, DARKBLUE);
+  DrawGameTextCentered(
+      L("Course: Programming Fundamentals  |  Advisor: Truong Toan Thinh",
+        "Môn: Cơ sở lập trình  |  GVHD: Trương Toàn Thịnh"),
+      400.0f, 338.0f, 600.0f, 22.0f, BLACK);
+  DrawGameTextCentered(
+      L("Group 02 (K26) - Faculty of Information Technology",
+        "Nhóm 02 (K26) - Khoa Công nghệ Thông tin"),
+      400.0f, 374.0f, 600.0f, 23.0f, DARKBLUE);
+  DrawGameTextCentered(L("VNUHCM - University of Science",
+                         "Trường ĐH Khoa học Tự nhiên, ĐHQG-HCM"),
+                       400.0f, 406.0f, 600.0f, 22.0f, DARKGRAY);
+
+  DrawLine(130, 432, 670, 432, Fade(GOLD, 0.7f));
+
+  DrawGameTextCentered(L("Team Members", "Thành viên thực hiện"), 400.0f,
+                       456.0f, 560.0f, 24.0f, DARKBLUE);
+
+  static const char *Members[5] = {"Phạm Nguyên Khải", "Đào Trọng Phú",
+                                   "Nguyễn Gia Bảo", "Đoàn Gia Huy",
+                                   "Đỗ Văn Thức"};
+  for (int i = 0; i < 5; ++i) {
+    DrawGameTextCentered(Members[i], 400.0f, 488.0f + i * 28.0f, 560.0f, 23.0f,
+                         BLACK);
+  }
+
+  DrawLine(130, 630, 670, 630, Fade(GOLD, 0.7f));
+
   DrawGameTextCentered(L("Built with C & Raylib", "Phát triển bằng C & Raylib"),
-                       400.0f, 515.0f, 480.0f, 28.0f, BLACK);
-  DrawGameTextCentered(L("Music: Mario Paint (ueotan)", "Nhạc nền: Mario Paint"),
-                       400.0f, 565.0f, 480.0f, 24.0f, DARKGRAY);
+                       400.0f, 658.0f, 560.0f, 21.0f, DARKGRAY);
+  DrawGameTextCentered(
+      L("Music: Mario Paint (ueotan)", "Nhạc nền: Mario Paint (ueotan)"),
+      400.0f, 688.0f, 560.0f, 20.0f, GRAY);
 
   ButtonProcessingEx(L("Main menu", "Menu chính"), 0, 750, 170, 800, 10, 10,
                      false);
